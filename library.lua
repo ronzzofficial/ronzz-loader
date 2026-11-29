@@ -15345,6 +15345,42 @@ function Library:Notify(...)
     return Data
 end
 
+function Library:BeginZanjiStartup(area)
+    if self.ZanjiStartupGate then return end
+    self.ZanjiStartupGate = true
+    self.ZanjiStartupTitle = "ZANJIHUB - " .. area
+    local toggleGui = self.ZanjiToggleGui
+    if toggleGui and toggleGui.Parent then toggleGui.Enabled = false end
+    local ok, notice = pcall(self.Notify, self, {
+        Title = self.ZanjiStartupTitle,
+        Description = "Initializing script, please wait...",
+        Persist = true,
+        Indeterminate = true,
+    })
+    if ok then self.ZanjiStartupNotice = notice end
+end
+
+function Library:FinishZanjiStartup(openWindow, success)
+    if self.ZanjiStartupGate ~= true then return end
+    local notice = self.ZanjiStartupNotice
+    if notice and type(notice.Destroy) == "function" then pcall(notice.Destroy, notice) end
+    self.ZanjiStartupNotice = nil
+    if success then
+        pcall(self.Notify, self, {
+            Title = self.ZanjiStartupTitle,
+            Description = "Script loaded successfully. Ready to use.",
+            Time = 4,
+        })
+    end
+    self.ZanjiStartupTitle = nil
+    self.ZanjiStartupGate = nil
+    local toggleGui = self.ZanjiToggleGui
+    if toggleGui and toggleGui.Parent then toggleGui.Enabled = true end
+    if type(self.Toggle) == "function" and self.Toggled ~= openWindow then
+        self:Toggle(openWindow)
+    end
+end
+
 function Library:CreateWindow(WindowInfo)
     WindowInfo = Library:Validate(WindowInfo, Templates.Window)
 
@@ -19916,6 +19952,11 @@ Library:GiveSignal(Teams.ChildRemoved:Connect(OnTeamChange))
 function Library:Unload()
     Library.Unloaded = true
     Library:SetStartupScheduler(nil)
+    local startupNotice = Library.ZanjiStartupNotice
+    if startupNotice and type(startupNotice.Destroy) == "function" then
+        pcall(startupNotice.Destroy, startupNotice)
+    end
+    Library.ZanjiStartupGate, Library.ZanjiStartupTitle, Library.ZanjiStartupNotice = nil, nil, nil
 
     --// Disconnect connections
     for Index = #Library.Signals, 1, -1 do
