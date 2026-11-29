@@ -1473,12 +1473,26 @@ local function GetTeams()
 end
 
 function Library:UpdateDependencyBoxes()
+    if self.StartupDependencyBatch then
+        self.StartupDependenciesDirty = true
+        return
+    end
+    local initializerActive = self.StartupScheduler ~= nil
     for _, Depbox in Library.DependencyBoxes do
+        if initializerActive then self:CheckpointUI() end
         Depbox:Update(true)
     end
 
     if Library.Searching then
         Library:UpdateSearch(Library.SearchText)
+    end
+end
+
+function Library:SetStartupDependencyBatch(enabled)
+    self.StartupDependencyBatch = enabled == true
+    if not enabled and self.StartupDependenciesDirty then
+        self.StartupDependenciesDirty = nil
+        if not self.Unloaded then self:UpdateDependencyBoxes() end
     end
 end
 
@@ -1899,8 +1913,10 @@ function Library:SetDPIScale(DPIScale: number)
         UIScale.Scale = Library.DPIScale - (tonumber(Library.ScalesOffset[UIScale]) or 0)
     end
 
+    local initializerActive = Library.StartupScheduler ~= nil
     for _, Option in Options do
         if Option.Type == "Dropdown" then
+            if initializerActive then Library:CheckpointUI() end
             Option:RecalculateListSize()
             Option:RefreshPool()
         end
@@ -15354,16 +15370,13 @@ function Library:BeginZanjiStartup(area)
     local ok, notice = pcall(self.Notify, self, {
         Title = self.ZanjiStartupTitle,
         Description = "Initializing script, please wait...",
-        Persist = true,
-        Indeterminate = true,
+        Time = 3,
     })
     if ok then self.ZanjiStartupNotice = notice end
 end
 
 function Library:FinishZanjiStartup(openWindow, success)
     if self.ZanjiStartupGate ~= true then return end
-    local notice = self.ZanjiStartupNotice
-    if notice and type(notice.Destroy) == "function" then pcall(notice.Destroy, notice) end
     self.ZanjiStartupNotice = nil
     if success then
         pcall(self.Notify, self, {
@@ -19952,6 +19965,7 @@ Library:GiveSignal(Teams.ChildRemoved:Connect(OnTeamChange))
 function Library:Unload()
     Library.Unloaded = true
     Library:SetStartupScheduler(nil)
+    Library.StartupDependencyBatch, Library.StartupDependenciesDirty = nil, nil
     local startupNotice = Library.ZanjiStartupNotice
     if startupNotice and type(startupNotice.Destroy) == "function" then
         pcall(startupNotice.Destroy, startupNotice)
