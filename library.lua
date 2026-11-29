@@ -20006,6 +20006,5 @@ end
 getgenv().Library = Library
 Library.ZanjiBuild = "2026-11-23-compact-notifications"
 Library.UIHost = "PlayerGui"
-pcall(function() print("[ZANJI UI] Library build: V13 native controls") end)
 
 return Library
