@@ -4273,12 +4273,7 @@ local OnlineFetchIcons, OnlineIcons = pcall(function()
         "loadstring/load is unavailable"
     )
 
-    local iconSource = game:HttpGet(
-        BaseURL
-        .. "source.lua?v="
-        .. tostring(os.time()),
-        true
-    )
+    local iconSource = game:HttpGet(BaseURL .. "source.lua", true)
 
     assert(
         type(iconSource) == "string"
@@ -15367,6 +15362,13 @@ function Library:BeginZanjiStartup(area)
     self.ZanjiStartupTitle = "ZANJIHUB - " .. area
     local toggleGui = self.ZanjiToggleGui
     if toggleGui and toggleGui.Parent then toggleGui.Enabled = false end
+    local env = type(getgenv) == "function" and getgenv() or _G
+    local runtime = env.ZANJIHUB69_LOADER_RUNTIME or _G.ZANJIHUB69_LOADER_RUNTIME
+    if type(runtime) == "table" and runtime.Loading == true and runtime.JobId == tostring(game.JobId)
+        and runtime.InitializingTitle == self.ZanjiStartupTitle then
+        self.ZanjiStartupUntil = runtime.InitializingUntil
+        return
+    end
     local ok, notice = pcall(self.Notify, self, {
         Title = self.ZanjiStartupTitle,
         Description = "Initializing script, please wait...",
@@ -15379,13 +15381,16 @@ function Library:FinishZanjiStartup(openWindow, success)
     if self.ZanjiStartupGate ~= true then return end
     self.ZanjiStartupNotice = nil
     if success then
-        pcall(self.Notify, self, {
-            Title = self.ZanjiStartupTitle,
-            Description = "Script loaded successfully. Ready to use.",
-            Time = 4,
-        })
+        local title = self.ZanjiStartupTitle
+        local function notifyReady()
+            if self.Unloaded then return end
+            pcall(self.Notify, self, {Title = title, Description = "Script loaded successfully. Ready to use.", Time = 4})
+        end
+        local delay = (self.ZanjiStartupUntil or 0) - os.clock()
+        if delay > 0 then task.delay(delay, notifyReady) else notifyReady() end
     end
     self.ZanjiStartupTitle = nil
+    self.ZanjiStartupUntil = nil
     self.ZanjiStartupGate = nil
     local toggleGui = self.ZanjiToggleGui
     if toggleGui and toggleGui.Parent then toggleGui.Enabled = true end
