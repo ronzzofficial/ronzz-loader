@@ -1179,7 +1179,7 @@ local Templates = {
     Input = {
         Text = "Input",
         Default = "",
-        Finished = false,
+        Finished = true,
         Numeric = false,
         ClearTextOnFocus = true,
         ClearTextOnBlur = false,
@@ -1431,6 +1431,42 @@ local function StopTween(Tween: TweenBase, Destroy: boolean?)
     if Destroy == true then
         pcall(Tween.Destroy, Tween)
     end
+end
+
+local function ConnectTextBoxSubmit(Box, Callback, Connections)
+    local FocusLost
+    if UserInputService.TouchEnabled then
+        local PendingBlur
+        local ReturnPressed = Box.ReturnPressedFromOnScreenKeyboard:Connect(function()
+            if Box:IsFocused() then
+                Box:ReleaseFocus(true)
+            elseif PendingBlur then
+                PendingBlur = nil
+                Callback(true)
+            end
+        end)
+        if Connections then table.insert(Connections, ReturnPressed) end
+
+        FocusLost = Box.FocusLost:Connect(function(Enter)
+            PendingBlur = nil
+            if Enter then
+                Callback(true)
+                return
+            end
+
+            -- Native keyboard Return can arrive after the focus change.
+            local function DiscardDraft()
+                if PendingBlur ~= DiscardDraft then return end
+                PendingBlur = nil
+                if not Library.Unloaded and not Box:IsFocused() then Callback(false) end
+            end
+            PendingBlur = DiscardDraft
+            task.defer(DiscardDraft)
+        end)
+    else
+        FocusLost = Box.FocusLost:Connect(Callback)
+    end
+    if Connections then table.insert(Connections, FocusLost) end
 end
 
 local function Trim(Text: string)
@@ -6073,8 +6109,10 @@ do
             end))
         end
 
-        table.insert(ColorPicker.Connections, HueBox.FocusLost:Connect(function(Enter)
+        ConnectTextBoxSubmit(HueBox, function(Enter)
+            if ColorPicker.Destroyed then return end
             if not Enter then
+                ColorPicker:Display()
                 return
             end
 
@@ -6084,10 +6122,12 @@ do
             end
 
             ColorPicker:Update()
-        end))
+        end, ColorPicker.Connections)
 
-        table.insert(ColorPicker.Connections, RgbBox.FocusLost:Connect(function(Enter)
+        ConnectTextBoxSubmit(RgbBox, function(Enter)
+            if ColorPicker.Destroyed then return end
             if not Enter then
+                ColorPicker:Display()
                 return
             end
 
@@ -6097,7 +6137,7 @@ do
             end
 
             ColorPicker:Update()
-        end))
+        end, ColorPicker.Connections)
 
         for _, BoxPair in {
             { HueBox, HueBoxStroke },
@@ -8090,26 +8130,15 @@ do
         end
 
         if Input.Finished then
-            table.insert(Input.Connections, Box.FocusLost:Connect(function(Enter)
-                -- Mobile users often dismiss the software keyboard with Back
-                -- instead of the Enter action. Commit the visible edit on any
-                -- mobile focus loss so the next focus cycle starts from the
-                -- exact text the user just entered.
-                if Library.IsMobile then
+            ConnectTextBoxSubmit(Box, function(Enter)
+                if Input.Destroyed then return end
+                if Enter and not Input.Disabled then
                     Input:SetValue(Box.Text)
-                    return
-                end
-
-                if not Enter then
-                    -- A draft is not saved until Enter: keep the textbox and
-                    -- green label in sync with the last accepted value.
+                else
                     Box.Text = tostring(Input.Value or "")
                     RefreshPreview()
-                    return
                 end
-
-                Input:SetValue(Box.Text)
-            end))
+            end, Input.Connections)
         else
             table.insert(Input.Connections, Box:GetPropertyChangedSignal("Text"):Connect(function()
                 if Box.Text == Input.Value then return end
@@ -8556,9 +8585,11 @@ do
                 end
             end))
 
-            table.insert(Slider.Connections, InputTextBox.FocusLost:Connect(function()
+            ConnectTextBoxSubmit(InputTextBox, function(Enter)
+                if Slider.Destroyed then return end
                 InputTextBox.Visible = false
                 DisplayLabel.Visible = true
+                if not Enter then return end
 
                 local Num = tonumber(InputTextBox.Text)
                 if not Num then
@@ -8567,7 +8598,7 @@ do
 
                 Num = Round(Num, Slider.Rounding)
                 Slider:SetValue(Num)
-            end))
+            end, Slider.Connections)
         end
 
         local LastTap = 0
@@ -10006,11 +10037,11 @@ local List = New("ScrollingFrame", {
                 }):Play()
             end)
 
-            TextBox.FocusLost:Connect(function(EnterPressed)
+            ConnectTextBoxSubmit(TextBox, function(EnterPressed)
                 local EditingValue = Entry.RowEditingValue or Entry.Value
                 local RowInfo = GetRowInputInfo(EditingValue)
 
-                if RowInfo then
+                if RowInfo and EnterPressed then
                     local Fallback =
                         Entry.RowInputCommitted
                         or ResolveRowInputValue(RowInfo, EditingValue)
@@ -10054,6 +10085,9 @@ local List = New("ScrollingFrame", {
                     )
                 end
 
+                if RowInfo and not EnterPressed then
+                    TextBox.Text = Entry.RowInputCommitted or ResolveRowInputValue(RowInfo, EditingValue)
+                end
                 Entry.RowEditingValue = nil
 
                 TweenService:Create(InputClip, Library.TweenInfo, {
@@ -10120,10 +10154,10 @@ local List = New("ScrollingFrame", {
                 Clip.BackgroundColor3 = LayeredStyle.InputHover
                 Stroke.Color = Library.Scheme.AccentColor
             end)
-            Input.FocusLost:Connect(function(EnterPressed)
+            ConnectTextBoxSubmit(Input, function(EnterPressed)
                 local EditingValue = Entry.Row2EditingValue or Entry.Value
                 local RowInfo = GetRowInputInfo(EditingValue, 2)
-                if RowInfo then
+                if RowInfo and EnterPressed then
                     local Fallback = Entry.Row2Committed or ResolveRowInputValue(RowInfo, EditingValue)
                     local NewValue = NormalizeRowInputValue(RowInfo, Input.Text, Fallback)
                     local Result = Library:SafeCallback(RowInfo.Callback, NewValue,
@@ -10135,6 +10169,9 @@ local List = New("ScrollingFrame", {
                     Entry.Row2Committed = NewValue
                     Library:SafeCallback(RowInfo.Changed, NewValue,
                         EditingValue, Dropdown, Input, EnterPressed == true)
+                end
+                if RowInfo and not EnterPressed then
+                    Input.Text = Entry.Row2Committed or ResolveRowInputValue(RowInfo, EditingValue)
                 end
                 Entry.Row2EditingValue = nil
                 Clip.BackgroundColor3 = LayeredStyle.InputBox
@@ -11946,40 +11983,40 @@ local List = New("ScrollingFrame", {
 
                 end)
 
-            InlineBox.FocusLost:
-                Connect(function()
+            ConnectTextBoxSubmit(InlineBox, function(Enter)
 
-                    Library.Registry[
-                        InlineStroke
-                    ].Color =
-                        function()
-                            return LayeredStyle.Border
-                        end
+                Library.Registry[
+                    InlineStroke
+                ].Color =
+                    function()
+                        return LayeredStyle.Border
+                    end
 
-                    TweenService:Create(
-                        InlineBoxClip,
-                        Library.TweenInfo,
-                        {
-                            BackgroundColor3 =
-                                LayeredStyle.InputBox,
-                        }
-                    ):Play()
+                TweenService:Create(
+                    InlineBoxClip,
+                    Library.TweenInfo,
+                    {
+                        BackgroundColor3 =
+                            LayeredStyle.InputBox,
+                    }
+                ):Play()
 
-                    TweenService:Create(
-                        InlineStroke,
-                        Library.TweenInfo,
-                        {
-                            Color =
-                                LayeredStyle.Border,
-                            Thickness = 1,
-                        }
-                    ):Play()
+                TweenService:Create(
+                    InlineStroke,
+                    Library.TweenInfo,
+                    {
+                        Color =
+                            LayeredStyle.Border,
+                        Thickness = 1,
+                    }
+                ):Play()
 
-                    InlineInput:SetValue(
-                        InlineBox.Text
-                    )
-
-                end)
+                if InlineInput.Finished and not Enter then
+                    InlineBox.Text = tostring(InlineInput.Value or "")
+                else
+                    InlineInput:SetValue(InlineBox.Text)
+                end
+            end)
 
             InlineBox:
                 GetPropertyChangedSignal("Text"):
