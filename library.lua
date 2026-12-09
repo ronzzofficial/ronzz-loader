@@ -139,7 +139,10 @@
             local AssetID = string.format("rbxassetid://%s", AssetData.RobloxId)
 
             if getcustomasset then
-                local Success, NewID = pcall(getcustomasset, AssetData.Path)
+                local Success, NewID = pcall(function()
+                    if isfile and not isfile(AssetData.Path) then return nil end
+                    return getcustomasset(AssetData.Path)
+                end)
 
                 if Success and NewID then
                     AssetID = NewID
@@ -157,21 +160,31 @@
 
             local AssetData = CustomImageManagerAssets[AssetName]
 
-            RecursiveCreatePath(AssetData.Path, true)
-
-            if ForceRedownload ~= true and isfile(AssetData.Path) then
-                return true, nil
-            end
-
             local success, errorMessage = pcall(function()
-                writefile(AssetData.Path, game:HttpGet(AssetData.URL))
+                if ForceRedownload ~= true and isfile(AssetData.Path) then return end
+                local body = game:HttpGet(AssetData.URL)
+                assert(type(body) == "string" and #body > 16 and not body:match("^%s*<"), "Invalid image response")
+                RecursiveCreatePath(AssetData.Path, true)
+                writefile(AssetData.Path, body)
+                AssetData.Id = nil
             end)
 
             return success, errorMessage
         end
 
-        for AssetName, _ in CustomImageManagerAssets do
-            CustomImageManager.DownloadAsset(AssetName)
+        -- Built-in images have Roblox asset IDs. Only warm their local copies
+        -- after the window has opened, and stop when the library is unloaded.
+        local warmed = false
+        function CustomImageManager.WarmBuiltins(isAlive)
+            if warmed then return end
+            warmed = true
+            task.defer(function()
+                for _, AssetName in ipairs({"TransparencyTexture", "SaturationMap", "LoadingIcon", "CheckIcon"}) do
+                    if not isAlive() then return end
+                    pcall(CustomImageManager.DownloadAsset, AssetName)
+                    task.wait()
+                end
+            end)
         end
     end
 
@@ -344,6 +357,7 @@
     -- BEGIN ZANJI SHARED PRESENTATION
     -- Pure, bounded display helpers used by all five groups and the live HUD.
     Library.ZanjiPresentationVersion = 1
+    Library.ZanjiDropdownOpenRefreshVersion = 1
     Library.ZanjiPresentationBuild = "2026-11-24-short-status"
     function Library:CompactText(value, limit, firstSentence)
         local text = tostring(value or ""):gsub("<[^>]->", "")
@@ -607,51 +621,6 @@
         if detail ~= "Idle" and detail ~= "Active" and detail ~= "Complete"
             and detail:lower() ~= state:lower() then text ..= " • " .. detail end
         return text
-    end
-    -- Bounded, per-library memoization of pure status formatting. No game state is cached.
-    do
-        local resolve = Library.ResolveAutomationStatus
-        local format = Library.FormatAutomationStatus
-        local function getCache(owner, field)
-            local cache = owner[field]
-            if not cache then
-                cache = {Values = {}, Count = 0}
-                owner[field] = cache
-            end
-            return cache
-        end
-        local function store(cache, key, value)
-            if cache.Count >= 256 then
-                table.clear(cache.Values)
-                cache.Count = 0
-            end
-            cache.Values[key] = value
-            cache.Count += 1
-        end
-        function Library:ResolveAutomationStatus(value, enabled, preserveDetail)
-            if self.Unloaded or type(value) ~= "string" or #value > 512 then
-                return resolve(self, value, enabled, preserveDetail)
-            end
-            local key = (enabled == false and "0" or "1") .. (preserveDetail and "1" or "0") .. value
-            local cache = getCache(self, "ZanjiResolveMemo")
-            local hit = cache.Values[key]
-            if hit then return hit[1], hit[2] end
-            local state, detail = resolve(self, value, enabled, preserveDetail)
-            store(cache, key, {state, detail})
-            return state, detail
-        end
-        function Library:FormatAutomationStatus(value, enabled)
-            if self.Unloaded or type(value) ~= "string" or #value > 512 then
-                return format(self, value, enabled)
-            end
-            local key = (enabled == false and "0" or "1") .. value
-            local cache = getCache(self, "ZanjiFormatMemo")
-            local hit = cache.Values[key]
-            if hit then return hit end
-            local result = format(self, value, enabled)
-            store(cache, key, result)
-            return result
-        end
     end
     function Library:SetStartupScheduler(callback)
         self.StartupScheduler = callback
@@ -2013,8 +1982,7 @@
     end
 
     function Library:GiveSignal(Connection: RBXScriptConnection | RBXScriptSignal)
-        local ConnectionType = typeof(Connection)
-        if Connection and (ConnectionType == "RBXScriptConnection" or ConnectionType == "RBXScriptSignal") then
+        if typeof(Connection) == "RBXScriptConnection" then
             table.insert(Library.Signals, Connection)
         end
 
@@ -4012,19 +3980,6 @@
         end
         SafeWidth = math.clamp(SafeWidth, 1, 100000)
 
-        local CacheKey, Cache
-        if not self.Unloaded and typeof(Font) == "Font" and #SafeText <= 512 then
-            CacheKey = table.concat({Font.Family, tostring(Font.Weight), tostring(Font.Style),
-                string.format("%.17g", SafeSize), string.format("%.17g", SafeWidth), SafeText}, "\0")
-            Cache = self.ZanjiTextBoundsMemo
-            if not Cache then
-                Cache = {Values = {}, Count = 0}
-                self.ZanjiTextBoundsMemo = Cache
-            end
-            local hit = Cache.Values[CacheKey]
-            if hit then return hit.X, hit.Y end
-        end
-
         local Success, Bounds = pcall(function()
             local Params = Instance.new("GetTextBoundsParams")
             Params.Text = SafeText
@@ -4036,14 +3991,6 @@
         end)
 
         if Success and Bounds then
-            if Cache and CacheKey and not self.Unloaded and not Cache.Values[CacheKey] then
-                if Cache.Count >= 512 then
-                    table.clear(Cache.Values)
-                    Cache.Count = 0
-                end
-                Cache.Values[CacheKey] = Bounds
-                Cache.Count += 1
-            end
             return Bounds.X, Bounds.Y
         end
 
@@ -4202,6 +4149,7 @@
 
     function Library:MakeDraggable(UI: GuiObject, DragFrame: GuiObject, IgnoreToggled: boolean?, IsMainWindow: boolean?)
         local StartPos
+        local dragInput
         local FramePos
         local Dragging = false
         local Changed
@@ -4209,20 +4157,22 @@
         local InputChanged
 
         InputBegan = DragFrame.InputBegan:Connect(function(Input: InputObject)
-            if not IsClickInput(Input) or IsMainWindow and Library.CantDragForced then
+            if Dragging or not IsClickInput(Input) or IsMainWindow and Library.CantDragForced then
                 return
             end
 
+            dragInput = Input
             StartPos = Input.Position
             FramePos = UI.Position
             Dragging = true
 
             Changed = Input.Changed:Connect(function()
-                if Input.UserInputState ~= Enum.UserInputState.End then
+                if Input.UserInputState ~= Enum.UserInputState.End and Input.UserInputState ~= Enum.UserInputState.Cancel then
                     return
                 end
 
                 Dragging = false
+                dragInput = nil
                 if Changed and Changed.Connected then
                     Changed:Disconnect()
                     Changed = nil
@@ -4237,6 +4187,7 @@
                 or not (ScreenGui and ScreenGui.Parent)
             then
                 Dragging = false
+                dragInput = nil
                 if Changed and Changed.Connected then
                     Changed:Disconnect()
                     Changed = nil
@@ -4245,7 +4196,8 @@
                 return
             end
 
-            if Dragging and IsHoverInput(Input) then
+            if Dragging and IsHoverInput(Input) and (Input == dragInput
+                or (dragInput.UserInputType ~= Enum.UserInputType.Touch and Input.UserInputType == Enum.UserInputType.MouseMovement)) then
                 local Delta = Input.Position - StartPos
                 UI.Position =
                     UDim2.new(FramePos.X.Scale, FramePos.X.Offset + Delta.X, FramePos.Y.Scale, FramePos.Y.Offset + Delta.Y)
@@ -4282,6 +4234,7 @@
 
     function Library:MakeResizable(UI: GuiObject, DragFrame: GuiObject, Callback: () -> ()?, GetMinimumWidth: (() -> number)?)
         local StartPos
+        local dragInput
         local FrameSize
         local Dragging = false
         local Changed
@@ -4289,20 +4242,22 @@
         local InputChanged
 
         InputBegan = DragFrame.InputBegan:Connect(function(Input: InputObject)
-            if not IsClickInput(Input) then
+            if Dragging or not IsClickInput(Input) then
                 return
             end
 
+            dragInput = Input
             StartPos = Input.Position
             FrameSize = UI.Size
             Dragging = true
 
             Changed = Input.Changed:Connect(function()
-                if Input.UserInputState ~= Enum.UserInputState.End then
+                if Input.UserInputState ~= Enum.UserInputState.End and Input.UserInputState ~= Enum.UserInputState.Cancel then
                     return
                 end
 
                 Dragging = false
+                dragInput = nil
                 if Changed and Changed.Connected then
                     Changed:Disconnect()
                     Changed = nil
@@ -4313,6 +4268,7 @@
         InputChanged = UserInputService.InputChanged:Connect(function(Input: InputObject)
             if not UI.Visible or not (ScreenGui and ScreenGui.Parent) then
                 Dragging = false
+                dragInput = nil
                 if Changed and Changed.Connected then
                     Changed:Disconnect()
                     Changed = nil
@@ -4321,7 +4277,8 @@
                 return
             end
 
-            if Dragging and IsHoverInput(Input) then
+            if Dragging and IsHoverInput(Input) and (Input == dragInput
+                or (dragInput.UserInputType ~= Enum.UserInputType.Touch and Input.UserInputType == Enum.UserInputType.MouseMovement)) then
                 local Delta = Input.Position - StartPos
                 -- Window-specific minimum; other draggable/resizable UIs keep their defaults.
                 local minimumWidth = Library.MinSize.X
@@ -5200,11 +5157,7 @@
                 local Tween = TweenService:Create(Menu, TweenInfo, { Size = OpenSize })
                 Table.OpenCloseTween = Tween
 
-                local Connection; Connection = Library:GiveSignal(Tween.Completed:Once(function()
-                    if Connection then
-                        Connection:Disconnect()
-                    end
-
+                Tween.Completed:Once(function()
                     if Table.OpenCloseTween == Tween then
                         StopTween(Table.OpenCloseTween, true)
                         Table.OpenCloseTween = nil
@@ -5213,7 +5166,7 @@
                             Menu.AutomaticSize = Enum.AutomaticSize.Y
                         end
                     end
-                end))
+                end)
 
                 Tween:Play()
             else
@@ -5274,11 +5227,7 @@
                 local Tween = TweenService:Create(Menu, TweenInfo, { Size = CollapsedSize })
                 Table.OpenCloseTween = Tween
 
-                local Connection; Connection = Library:GiveSignal(Tween.Completed:Once(function(PlaybackState)
-                    if Connection then
-                        Connection:Disconnect()
-                    end
-
+                Tween.Completed:Once(function()
                     if Table.OpenCloseTween == Tween then
                         StopTween(Table.OpenCloseTween, true)
                         Table.OpenCloseTween = nil
@@ -5288,7 +5237,7 @@
                             Menu.AutomaticSize = Enum.AutomaticSize.Y
                         end
                     end
-                end))
+                end)
 
                 Tween:Play()
             else
@@ -5414,7 +5363,7 @@
 
         local function DoHover()
             if
-                CurrentHoverInstance == HoverInstance
+                Library.Unloaded or TooltipTable.Destroyed or CurrentHoverInstance == HoverInstance
                 or Library.ActiveDialog
                 or (CurrentMenu and Library:MouseIsOverFrame(CurrentMenu.Menu, Mouse))
                 or (TooltipTable.Disabled and typeof(DisabledInfoStr) ~= "string")
@@ -5434,7 +5383,8 @@
             TooltipLabel.Visible = true
 
             while
-                (Library.Toggled or Library.ActiveLoading)
+                CurrentHoverInstance == HoverInstance and not Library.Unloaded and not TooltipTable.Destroyed
+                and (Library.Toggled or Library.ActiveLoading)
                 and not Library.ActiveDialog
                 and Library:MouseIsOverFrame(HoverInstance, Mouse)
                 and not (CurrentMenu and Library:MouseIsOverFrame(CurrentMenu.Menu, Mouse))
@@ -5447,8 +5397,10 @@
                 RunService.RenderStepped:Wait()
             end
 
-            TooltipLabel.Visible = false
-            CurrentHoverInstance = nil
+            if CurrentHoverInstance == HoverInstance then
+                TooltipLabel.Visible = false
+                CurrentHoverInstance = nil
+            end
         end
 
         local function GiveSignal(Connection: RBXScriptConnection | RBXScriptSignal)
@@ -5472,6 +5424,9 @@
         end))
 
         function TooltipTable:Destroy()
+            if TooltipTable.Destroyed then return end
+            TooltipTable.Destroyed = true
+            Tooltips[TooltipTable] = nil
             for Index = #TooltipTable.Signals, 1, -1 do
                 local Connection = table.remove(TooltipTable.Signals, Index)
                 if Connection and Connection.Connected then
@@ -5488,7 +5443,7 @@
             end
         end
 
-        table.insert(Tooltips, TooltipLabel)
+        Tooltips[TooltipTable] = true
         return TooltipTable
     end
 
@@ -5756,7 +5711,15 @@
             "loadstring/load is unavailable"
         )
 
-        local iconSource = game:HttpGet(BaseURL .. "source.lua", true)
+        local env = getgenv()
+        local prefetched = env.ZANJI_UI_ICON_PREFETCH
+        local iconSource
+        if type(prefetched) == "table" and prefetched.Attempted == true then
+            iconSource = prefetched.Source
+        else
+            -- Standalone consumers keep the existing optional icon source.
+            iconSource = game:HttpGet(BaseURL .. "source.lua", true)
+        end
 
         assert(
             type(iconSource) == "string"
@@ -5777,10 +5740,18 @@
 
         return chunk()
     end)
-    if OnlineFetchIcons and OnlineIcons then
+    local iconEnv = getgenv()
+    if OnlineFetchIcons and type(OnlineIcons) == "table" and type(OnlineIcons.GetAsset) == "function" then
+        iconEnv.ZANJI_UI_LAST_ICON_MODULE = OnlineIcons
         Library:SetIconModule(OnlineIcons)
+    elseif type(iconEnv.ZANJI_UI_LAST_ICON_MODULE) == "table"
+        and type(iconEnv.ZANJI_UI_LAST_ICON_MODULE.GetAsset) == "function" then
+        Library:SetIconModule(iconEnv.ZANJI_UI_LAST_ICON_MODULE)
     end
 
+    if not CheckIcon then
+        CheckIcon = {Url = CustomImageManager.GetAsset("CheckIcon"), ImageRectOffset = Vector2.zero, ImageRectSize = Vector2.zero}
+    end
     local BaseAddons = {}
     do
         local Funcs = {}
@@ -10329,7 +10300,7 @@
                 Callback = Info.Callback,
                 Changed = Info.Changed,
                 RefreshFunc = Info.RefreshFunc or Info.RefreshValues,
-                InventoryRefresh = Info.InventoryRefresh == true,
+                InventoryRefresh = false, -- Z69: refresh automatically on each open
                 EquipFunc = type(Info.EquipFunc) == "function" and Info.EquipFunc or nil,
                 ShowEquipAction = Info.ShowEquipAction == true or type(Info.EquipFunc) == "function",
 
@@ -10338,6 +10309,21 @@
 
                 Type = "Dropdown",
             }
+
+            do
+                local originalFormatter = Info.FormatDisplayValue
+                if Info.ZanjiQuantitySnapshot == true and type(originalFormatter) == "function" then
+                    Dropdown.ZanjiFormatterCache = {}
+                    Info.FormatDisplayValue = function(value, ...)
+                        local cache = Dropdown.ZanjiFormatterCache
+                        local result = cache[value]
+                        if result ~= nil then return result end
+                        result = originalFormatter(value, ...)
+                        if result ~= nil and value ~= nil then cache[value] = result end
+                        return result
+                    end
+                end
+            end
 
             local CompactMobileDropdown = Library.IsMobile == true
             local ControlTopPadding = CompactMobileDropdown and 5 or 6
@@ -11071,7 +11057,6 @@
                     local hasSearch = Info.Searchable == true
                     local hasBulk = (Info.Multi == true and Info.ShowBulkActions ~= false)
                         or (Info.Multi ~= true and Info.AllowNull == true)
-                        or type(Dropdown.RefreshFunc) == "function"
                         or type(Dropdown.EquipFunc) == "function"
                     if hasSearch and hasBulk then
                         desiredW = math.max(desiredW, math.floor(340 * scale))
@@ -12315,9 +12300,8 @@
 
             function Dropdown:SetRefreshFunc(Func, ShowInventoryRefresh)
                 Dropdown.RefreshFunc = type(Func) == "function" and Func or nil
-                if ShowInventoryRefresh ~= nil then
-                    Dropdown.InventoryRefresh = ShowInventoryRefresh == true
-                end
+                -- Compatibility parameter retained; the popup no longer needs a Refresh button.
+                Dropdown.InventoryRefresh = false
                 RefreshButton.Visible = Dropdown.InventoryRefresh
                     and type(Dropdown.RefreshFunc) == "function"
                 BulkActions.Visible = (Info.Multi == true and Info.ShowBulkActions ~= false)
@@ -12347,19 +12331,22 @@
                     return false
                 end
 
+                local revision = Dropdown.ZanjiValuesRevision or 0
                 local ok, result = pcall(Dropdown.RefreshFunc, Dropdown)
                 if not ok then
                     warn("[Dropdown Refresh] " .. tostring(result))
                     return false
                 end
 
-                if type(result) == "table" then
-                    Dropdown:SetValues(result)
-                else
-                    Dropdown:BuildDropdownList(MenuState.Active)
+                if (Dropdown.ZanjiValuesRevision or 0) == revision then
+                    if type(result) == "table" then
+                        Dropdown:SetValues(result)
+                    elseif not MenuState.Opening then
+                        Dropdown:BuildDropdownList(MenuState.Active)
+                    end
                 end
 
-                ApplyPopupLayout()
+                if not MenuState.Opening then ApplyPopupLayout() end
                 return true
             end
 
@@ -12421,6 +12408,7 @@
             end
 
             function Dropdown:SetValues(Values)
+                Dropdown.ZanjiValuesRevision = (Dropdown.ZanjiValuesRevision or 0) + 1
                 if UseValueOptions then
                     local ValuesList, ValueOptions, OptionByValue, ValueLookup = NormalizeDropdownValues(Values)
 
@@ -12563,9 +12551,23 @@
             -- end
 
             function MenuState:Open()
-                -- V11.21: opening is passive; never refresh/rebuild data from RefreshFunc here.
-                if MenuState.Active or Dropdown.Disabled then
+                -- Z69: one fresh snapshot per open; search, scrolling and selection reuse it.
+                if MenuState.Active or MenuState.Opening or Dropdown.Disabled then
                     return
+                end
+                MenuState.Opening = true
+                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
+                if type(Dropdown.RefreshFunc) == "function" then
+                    local ok, err = pcall(Dropdown.RefreshValues, Dropdown)
+                    if not ok then warn("[Dropdown Open Refresh] " .. tostring(err)) end
+                end
+                MenuState.Opening = false
+                if Library.Unloaded or Dropdown.Disabled then return end
+                if Dropdown.ZanjiFormatterCache then
+                    -- Precompute all rows, including rows outside the virtualized viewport.
+                    for _, value in ipairs(Dropdown.Values or {}) do
+                        pcall(GetDisplayText, value)
+                    end
                 end
 
                 if SearchInput.Visible and SearchInput.Text ~= "" then
@@ -12809,13 +12811,28 @@
                 Callback = Info.Callback,
                 Changed = Info.Changed,
                 RefreshFunc = Info.RefreshFunc or Info.RefreshValues,
-                InventoryRefresh = Info.InventoryRefresh == true,
+                InventoryRefresh = false, -- Z69: refresh automatically on each open
 
                 Disabled = Info.Disabled,
                 Visible = Info.Visible,
 
                 Type = "Dropdown",
             }
+
+            do
+                local originalFormatter = Info.FormatDisplayValue
+                if Info.ZanjiQuantitySnapshot == true and type(originalFormatter) == "function" then
+                    Dropdown.ZanjiFormatterCache = {}
+                    Info.FormatDisplayValue = function(value, ...)
+                        local cache = Dropdown.ZanjiFormatterCache
+                        local result = cache[value]
+                        if result ~= nil then return result end
+                        result = originalFormatter(value, ...)
+                        if result ~= nil and value ~= nil then cache[value] = result end
+                        return result
+                    end
+                end
+            end
 
             local function FormatZanjiDropdownValue(Value)
                 if Info.ZanjiGardenStyle == true then
@@ -13954,7 +13971,6 @@
                     local hasSearch = Info.Searchable == true
                     local hasBulk = (Info.Multi == true and Info.ShowBulkActions ~= false)
                         or (Info.Multi ~= true and Info.AllowNull == true)
-                        or type(Dropdown.RefreshFunc) == "function"
                     if hasSearch and hasBulk then
                         desiredW = math.max(desiredW, math.floor(340 * scale))
                     elseif hasSearch then
@@ -14789,9 +14805,8 @@
 
             function Dropdown:SetRefreshFunc(Func, ShowInventoryRefresh)
                 Dropdown.RefreshFunc = type(Func) == "function" and Func or nil
-                if ShowInventoryRefresh ~= nil then
-                    Dropdown.InventoryRefresh = ShowInventoryRefresh == true
-                end
+                -- Compatibility parameter retained; the popup no longer needs a Refresh button.
+                Dropdown.InventoryRefresh = false
                 RefreshButton.Visible = Dropdown.InventoryRefresh
                     and type(Dropdown.RefreshFunc) == "function"
                 BulkActions.Visible = (Info.Multi == true and Info.ShowBulkActions ~= false)
@@ -14804,19 +14819,22 @@
                     return false
                 end
 
+                local revision = Dropdown.ZanjiValuesRevision or 0
                 local ok, result = pcall(Dropdown.RefreshFunc, Dropdown)
                 if not ok then
                     warn("[Dropdown Refresh] " .. tostring(result))
                     return false
                 end
 
-                if type(result) == "table" then
-                    Dropdown:SetValues(result)
-                else
-                    Dropdown:BuildDropdownList(MenuState.Active)
+                if (Dropdown.ZanjiValuesRevision or 0) == revision then
+                    if type(result) == "table" then
+                        Dropdown:SetValues(result)
+                    elseif not MenuState.Opening then
+                        Dropdown:BuildDropdownList(MenuState.Active)
+                    end
                 end
 
-                ApplyPopupLayout()
+                if not MenuState.Opening then ApplyPopupLayout() end
                 return true
             end
 
@@ -14872,6 +14890,7 @@
             end
 
             function Dropdown:SetValues(Values)
+                Dropdown.ZanjiValuesRevision = (Dropdown.ZanjiValuesRevision or 0) + 1
                 Dropdown.Values = Values
                 Dropdown:BuildDropdownList(MenuState.Active)
             end
@@ -14965,9 +14984,23 @@
             -- end
 
             function MenuState:Open()
-                -- V11.21: opening is passive; never refresh/rebuild data from RefreshFunc here.
-                if MenuState.Active or Dropdown.Disabled then
+                -- Z69: one fresh snapshot per open; search, scrolling and selection reuse it.
+                if MenuState.Active or MenuState.Opening or Dropdown.Disabled then
                     return
+                end
+                MenuState.Opening = true
+                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
+                if type(Dropdown.RefreshFunc) == "function" then
+                    local ok, err = pcall(Dropdown.RefreshValues, Dropdown)
+                    if not ok then warn("[Dropdown Open Refresh] " .. tostring(err)) end
+                end
+                MenuState.Opening = false
+                if Library.Unloaded or Dropdown.Disabled then return end
+                if Dropdown.ZanjiFormatterCache then
+                    -- Precompute all rows, including rows outside the virtualized viewport.
+                    for _, value in ipairs(Dropdown.Values or {}) do
+                        pcall(Info.FormatDisplayValue, value)
+                    end
                 end
 
                 if SearchInput.Visible and SearchInput.Text ~= "" then
@@ -16044,6 +16077,7 @@
             end
 
             function Depbox:Resize()
+                if Depbox.Destroyed or Library.Unloaded then return end
                 if Anchored then
                     if HideWhenInactive and not Depbox.Visible then
                         DepboxContainer.Size = UDim2.new(1, 0, 0, 0)
@@ -16194,14 +16228,16 @@
                     end
                 end
 
-                for _, Element in Depbox.Elements do
-                    if Element.Destroy then
+                for index = #Depbox.Elements, 1, -1 do
+                    local Element = Depbox.Elements[index]
+                    if Element and Element.Destroy then
                         Element:Destroy()
                     end
                 end
 
-                for _, SubDepbox in Depbox.DependencyBoxes do
-                    if SubDepbox.Destroy then
+                for index = #Depbox.DependencyBoxes, 1, -1 do
+                    local SubDepbox = Depbox.DependencyBoxes[index]
+                    if SubDepbox and SubDepbox.Destroy then
                         SubDepbox:Destroy()
                     end
                 end
@@ -16295,6 +16331,7 @@
             }
 
             function DepGroupbox:Resize()
+                if DepGroupbox.Destroyed or Library.Unloaded then return end
                 DepGroupboxContainer.Size = UDim2.new(1, 0, 0, (DepGroupboxList.AbsoluteContentSize.Y / Library.DPIScale) + 18)
             end
 
@@ -16358,14 +16395,16 @@
                     end
                 end
 
-                for _, Element in DepGroupbox.Elements do
-                    if Element.Destroy then
+                for index = #DepGroupbox.Elements, 1, -1 do
+                    local Element = DepGroupbox.Elements[index]
+                    if Element and Element.Destroy then
                         Element:Destroy()
                     end
                 end
 
-                for _, SubDepbox in DepGroupbox.DependencyBoxes do
-                    if SubDepbox.Destroy then
+                for index = #DepGroupbox.DependencyBoxes, 1, -1 do
+                    local SubDepbox = DepGroupbox.DependencyBoxes[index]
+                    if SubDepbox and SubDepbox.Destroy then
                         SubDepbox:Destroy()
                     end
                 end
@@ -18634,7 +18673,7 @@
                     end
 
                     function Tab:Resize()
-                        if Tabbox.ActiveTab ~= Tab then
+                        if Tab.Destroyed or Library.Unloaded or Tabbox.ActiveTab ~= Tab then
                             return
                         end
 
@@ -18660,14 +18699,16 @@
                             end
                         end
 
-                        for _, Element in Tab.Elements do
-                            if Element.Destroy then
+                        for index = #Tab.Elements, 1, -1 do
+                            local Element = Tab.Elements[index]
+                            if Element and Element.Destroy then
                                 Element:Destroy()
                             end
                         end
 
-                        for _, SubDepbox in Tab.DependencyBoxes do
-                            if SubDepbox.Destroy then
+                        for index = #Tab.DependencyBoxes, 1, -1 do
+                            local SubDepbox = Tab.DependencyBoxes[index]
+                            if SubDepbox and SubDepbox.Destroy then
                                 SubDepbox:Destroy()
                             end
                         end
@@ -19003,12 +19044,11 @@
                 }
 
                 local ResizeTween
-                local ResizeTarget
+                local resizeTarget
                 local CollapseArrowTween
 
                 function Groupbox:Resize()
                     if Groupbox.Destroyed or Library.Unloaded then return end
-
                     local TopSize = (GroupboxTop.AbsoluteSize.Y / Library.DPIScale)
                     local MeasuredContentHeight = math.max(0, GroupboxList.AbsoluteContentSize.Y / Library.DPIScale)
                     local ContainerSize = MeasuredContentHeight + 16
@@ -19016,29 +19056,26 @@
 
                     local TargetSize = UDim2.new(1, 0, 0, if Groupbox.Collapsed then TopSize else (TopSize + 1 + ContentShellSize))
 
-                    local ShellSize = UDim2.new(1, 0, 0, ContentShellSize)
-                    local InnerSize = UDim2.new(1, -16, 0, ContainerSize)
-                    if GroupboxContentShell.Size ~= ShellSize then GroupboxContentShell.Size = ShellSize end
-                    if GroupboxContainer.Size ~= InnerSize then GroupboxContainer.Size = InnerSize end
-                    if GroupboxLine.Visible == Groupbox.Collapsed then GroupboxLine.Visible = not Groupbox.Collapsed end
-                    local Animate = Library.Animations and Library.Animations.Groupbox
-                    if ResizeTween and Animate and ResizeTarget == TargetSize then return end
+                    GroupboxContentShell.Size = UDim2.new(1, 0, 0, ContentShellSize)
+                    GroupboxContainer.Size = UDim2.new(1, -16, 0, ContainerSize)
+                    GroupboxLine.Visible = not Groupbox.Collapsed
+                    local animate = Library.Animations and Library.Animations.Groupbox
                     if ResizeTween then
+                        if animate and resizeTarget == TargetSize then return end
                         local previous = ResizeTween
-                        ResizeTween = nil
+                        ResizeTween, resizeTarget = nil, nil
                         StopTween(previous, true)
                     end
                     if GroupboxHolder.Size == TargetSize then return end
-                    ResizeTarget = TargetSize
-                    if Animate then
+                    if animate then
                         local TweenInfo = Library.GroupboxTweenInfo or TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
                         local Tween = TweenService:Create(GroupboxHolder, TweenInfo, { Size = TargetSize })
-                        ResizeTween = Tween
+                        ResizeTween, resizeTarget = Tween, TargetSize
 
                         Tween.Completed:Once(function()
                             if ResizeTween == Tween then
-                                ResizeTween = nil
-                                StopTween(Tween, true)
+                                ResizeTween, resizeTarget = nil, nil
+                                Tween:Destroy()
                             end
                         end)
 
@@ -19048,30 +19085,18 @@
                     end
                 end
 
-                -- Keep the layered inner container synced with its controls.
-                -- UIListLayout.AbsoluteContentSize can update one frame after an element
-                -- is inserted; without this signal the outer groupbox may keep its old
-                -- height and controls appear to spill outside / overlap the next box.
-                local GroupboxContentSizeConnection =
-                    GroupboxList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-                        if Groupbox.Destroyed or Groupbox.ResizeQueued then return end
-                        Groupbox.ResizeQueued = true
-                        task.defer(function()
-                            Groupbox.ResizeQueued = nil
-                            if not Groupbox.Destroyed and not Library.Unloaded then
-                                Groupbox:Resize()
-                            end
-                        end)
-                    end)
-                table.insert(Groupbox.Connections, GroupboxContentSizeConnection)
-
-                -- One deferred pass handles controls that already mounted before the
-                -- first AbsoluteContentSize notification is delivered by Roblox.
-                task.defer(function()
-                    if not Groupbox.Destroyed then
+                local resizeQueued = false
+                local function queueResize()
+                    if resizeQueued or Groupbox.Destroyed or Library.Unloaded then return end
+                    resizeQueued = true
+                    task.defer(function()
+                        resizeQueued = false
                         Groupbox:Resize()
-                    end
-                end)
+                    end)
+                end
+                table.insert(Groupbox.Connections,
+                    GroupboxList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(queueResize))
+                queueResize()
 
                 function Groupbox:SetDescription(Description: string | nil)
                     Library:SetZanjiUIText(GroupboxDescription, "Text", Description, 82, true)
@@ -19102,16 +19127,12 @@
                         local Tween = TweenService:Create(GroupboxCollapseArrow, TweenInfo, { Rotation = TargetRotation })
                         CollapseArrowTween = Tween
 
-                        local Connection; Connection = Library:GiveSignal(Tween.Completed:Connect(function()
-                            if Connection then
-                                Connection:Disconnect()
-                            end
-
+                        Tween.Completed:Once(function()
                             if CollapseArrowTween == Tween then
                                 StopTween(CollapseArrowTween, true)
                                 CollapseArrowTween = nil
                             end
-                        end))
+                        end)
 
                         Tween:Play()
                     else
@@ -19130,9 +19151,8 @@
                     Groupbox.Destroyed = true
 
                     if ResizeTween then
-                        local previous = ResizeTween
+                        StopTween(ResizeTween, true)
                         ResizeTween = nil
-                        StopTween(previous, true)
                     end
 
                     if CollapseArrowTween then
@@ -19146,15 +19166,17 @@
                         end
                     end
 
-                    for _, Element in Groupbox.Elements do
-                        if Element.Destroy then
+                    for index = #Groupbox.Elements, 1, -1 do
+                        local Element = Groupbox.Elements[index]
+                        if Element and Element.Destroy then
                             Element:Destroy()
                         end
                     end
                     table.clear(Groupbox.Elements)
 
-                    for _, SubDepbox in Groupbox.DependencyBoxes do
-                        if SubDepbox.Destroy then
+                    for index = #Groupbox.DependencyBoxes, 1, -1 do
+                        local SubDepbox = Groupbox.DependencyBoxes[index]
+                        if SubDepbox and SubDepbox.Destroy then
                             SubDepbox:Destroy()
                         end
                     end
@@ -19386,8 +19408,9 @@
                 end
                 table.clear(Tab.Tabboxes)
 
-                for _, DepGroupbox in Tab.DependencyGroupboxes do
-                    if DepGroupbox.Destroy then
+                for index = #Tab.DependencyGroupboxes, 1, -1 do
+                    local DepGroupbox = Tab.DependencyGroupboxes[index]
+                    if DepGroupbox and DepGroupbox.Destroy then
                         DepGroupbox:Destroy()
                     end
                 end
@@ -21491,9 +21514,9 @@
     Library:GiveSignal(Teams.ChildRemoved:Connect(OnTeamChange))
 
     function Library:Unload()
+        if Library.Unloaded then return end
         Library.Unloaded = true
         Library:ClearZanjiLocalization()
-        Library.ZanjiResolveMemo, Library.ZanjiFormatMemo, Library.ZanjiTextBoundsMemo = nil, nil, nil
         Library:SetStartupScheduler(nil)
         Library.StartupDependencyBatch, Library.StartupDependenciesDirty = nil, nil
         for _, Notification in Library.Notifications do
@@ -21511,29 +21534,21 @@
         end
 
         --// Run Unload Callbacks
-        for _ = 1, #Library.UnloadSignals do
-            local Callback = table.remove(Library.UnloadSignals, 1)
-
-            if Callback then
-                Library:SafeCallback(Callback)
-            end
+        local callbacks = Library.UnloadSignals
+        Library.UnloadSignals = {}
+        for _, Callback in ipairs(callbacks) do
+            Library:SafeCallback(Callback)
         end
 
         --// Destroy elements
-        for Index = #Library.Tabs, 1, -1 do
-            local Tab = table.remove(Library.Tabs, Index)
-
+        for _, Tab in table.clone(Library.Tabs) do
             if Tab and Tab.Destroy then
                 Library:SafeCallback(Tab.Destroy, Tab)
             end
         end
 
-        for Index = #Tooltips, 1, -1 do
-            local Tooltip = table.remove(Tooltips, Index)
-
-            if Tooltip and Tooltip.Destroy then
-                Library:SafeCallback(Tooltip.Destroy, Tooltip)
-            end
+        for Tooltip in Tooltips do
+            Library:SafeCallback(Tooltip.Destroy, Tooltip)
         end
 
         if Library.ActiveLoading then
@@ -21584,7 +21599,9 @@
         Library.KeybindFrame = nil
         Library.KeybindContainer = nil
 
-        getgenv().Library = nil
+        if getgenv().Library == Library then
+            getgenv().Library = nil
+        end
     end
 
     getgenv().Library = Library
