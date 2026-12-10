@@ -9175,10 +9175,20 @@
                 end
             end
 
+            local pairQueued, pairRunning, pairDirty = false, false, false
             local function DeferPairSync()
-                if not Owner.Destroyed and Row.Parent then
-                    task.defer(SyncPairHeight)
-                end
+                if Owner.Destroyed or Library.Unloaded or not Row.Parent then return end
+                if pairRunning then pairDirty = true; return end
+                if pairQueued then return end
+                pairQueued = true
+                task.delay(0, function()
+                    if Owner.Destroyed or Library.Unloaded or not Row.Parent then pairQueued = false; return end
+                    pairRunning, pairDirty = true, false
+                    local ok, issue = pcall(SyncPairHeight)
+                    pairRunning, pairQueued = false, false
+                    if not ok then warn("[ZANJI] Paired control resize: " .. tostring(issue)); return end
+                    if pairDirty then DeferPairSync() end
+                end)
             end
             local LeftConnection = LeftList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(DeferPairSync)
             local RightConnection = RightList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(DeferPairSync)
@@ -19047,7 +19057,7 @@
                 local resizeTarget
                 local CollapseArrowTween
 
-                function Groupbox:Resize()
+                local function applyResize()
                     if Groupbox.Destroyed or Library.Unloaded then return end
                     local TopSize = (GroupboxTop.AbsoluteSize.Y / Library.DPIScale)
                     local MeasuredContentHeight = math.max(0, GroupboxList.AbsoluteContentSize.Y / Library.DPIScale)
@@ -19056,9 +19066,11 @@
 
                     local TargetSize = UDim2.new(1, 0, 0, if Groupbox.Collapsed then TopSize else (TopSize + 1 + ContentShellSize))
 
-                    GroupboxContentShell.Size = UDim2.new(1, 0, 0, ContentShellSize)
-                    GroupboxContainer.Size = UDim2.new(1, -16, 0, ContainerSize)
-                    GroupboxLine.Visible = not Groupbox.Collapsed
+                    local shellSize = UDim2.new(1, 0, 0, ContentShellSize)
+                    local containerSize = UDim2.new(1, -16, 0, ContainerSize)
+                    if GroupboxContentShell.Size ~= shellSize then GroupboxContentShell.Size = shellSize end
+                    if GroupboxContainer.Size ~= containerSize then GroupboxContainer.Size = containerSize end
+                    if GroupboxLine.Visible == Groupbox.Collapsed then GroupboxLine.Visible = not Groupbox.Collapsed end
                     local animate = Library.Animations and Library.Animations.Groupbox
                     if ResizeTween then
                         if animate and resizeTarget == TargetSize then return end
@@ -19085,14 +19097,28 @@
                     end
                 end
 
-                local resizeQueued = false
+                -- All callers share one next-Heartbeat layout pass. A size signal
+                -- emitted inside the pass cannot recursively defer another pass.
+                local resizeQueued, resizing, resizeDirty = false, false, false
                 local function queueResize()
-                    if resizeQueued or Groupbox.Destroyed or Library.Unloaded then return end
+                    if Groupbox.Destroyed or Library.Unloaded then return end
+                    if resizing then resizeDirty = true; return end
+                    if resizeQueued then return end
                     resizeQueued = true
-                    task.defer(function()
-                        resizeQueued = false
-                        Groupbox:Resize()
+                    task.delay(0, function()
+                        if Groupbox.Destroyed or Library.Unloaded then resizeQueued = false; return end
+                        resizing, resizeDirty = true, false
+                        local ok, issue = pcall(applyResize)
+                        resizing, resizeQueued = false, false
+                        if not ok then
+                            warn("[ZANJI] Groupbox resize: " .. tostring(issue))
+                            return
+                        end
+                        if resizeDirty then queueResize() end
                     end)
+                end
+                function Groupbox:Resize()
+                    queueResize()
                 end
                 table.insert(Groupbox.Connections,
                     GroupboxList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(queueResize))
