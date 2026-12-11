@@ -10310,7 +10310,7 @@
                 Callback = Info.Callback,
                 Changed = Info.Changed,
                 RefreshFunc = Info.RefreshFunc or Info.RefreshValues,
-                InventoryRefresh = false, -- Z69: refresh automatically on each open
+                InventoryRefresh = Info.InventoryRefresh == true, -- exact inventory lists refresh on demand
                 EquipFunc = type(Info.EquipFunc) == "function" and Info.EquipFunc or nil,
                 ShowEquipAction = Info.ShowEquipAction == true or type(Info.EquipFunc) == "function",
 
@@ -10854,7 +10854,13 @@
             local function GetRowInputInfo(Value, Slot)
                 if not UseValueOptions then return nil end
                 local Option = Dropdown.OptionByValue and Dropdown.OptionByValue[Value]
-                local RowInput = Option and (Slot == 2 and Option.RowInput2 or Option.RowInput) or nil
+                if not Option then return nil end
+                local RowInput
+                if Slot == 2 then
+                    RowInput = Option.RowInput2
+                else
+                    RowInput = Option.RowInput
+                end
                 return typeof(RowInput) == "table" and RowInput or nil
             end
 
@@ -12310,8 +12316,10 @@
 
             function Dropdown:SetRefreshFunc(Func, ShowInventoryRefresh)
                 Dropdown.RefreshFunc = type(Func) == "function" and Func or nil
-                -- Compatibility parameter retained; the popup no longer needs a Refresh button.
-                Dropdown.InventoryRefresh = false
+                -- Preserve constructor policy unless explicitly overridden by the caller.
+                if ShowInventoryRefresh ~= nil then
+                    Dropdown.InventoryRefresh = ShowInventoryRefresh == true
+                end
                 RefreshButton.Visible = Dropdown.InventoryRefresh
                     and type(Dropdown.RefreshFunc) == "function"
                 BulkActions.Visible = (Info.Multi == true and Info.ShowBulkActions ~= false)
@@ -12337,12 +12345,15 @@
             end
 
             function Dropdown:RefreshValues()
-                if Dropdown.Disabled or type(Dropdown.RefreshFunc) ~= "function" then
+                if Dropdown.Disabled or Dropdown.ZanjiRefreshBusy or type(Dropdown.RefreshFunc) ~= "function" then
                     return false
                 end
 
+                Dropdown.ZanjiRefreshBusy = true
+                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
                 local revision = Dropdown.ZanjiValuesRevision or 0
                 local ok, result = pcall(Dropdown.RefreshFunc, Dropdown)
+                Dropdown.ZanjiRefreshBusy = false
                 if not ok then
                     warn("[Dropdown Refresh] " .. tostring(result))
                     return false
@@ -12561,13 +12572,13 @@
             -- end
 
             function MenuState:Open()
-                -- Z69: one fresh snapshot per open; search, scrolling and selection reuse it.
+                -- Z69: type lists refresh on open; inventory lists reuse the last manual snapshot.
                 if MenuState.Active or MenuState.Opening or Dropdown.Disabled then
                     return
                 end
                 MenuState.Opening = true
-                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
-                if type(Dropdown.RefreshFunc) == "function" then
+                if not Dropdown.InventoryRefresh and Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
+                if not Dropdown.InventoryRefresh and type(Dropdown.RefreshFunc) == "function" then
                     local ok, err = pcall(Dropdown.RefreshValues, Dropdown)
                     if not ok then warn("[Dropdown Open Refresh] " .. tostring(err)) end
                 end
@@ -12821,7 +12832,7 @@
                 Callback = Info.Callback,
                 Changed = Info.Changed,
                 RefreshFunc = Info.RefreshFunc or Info.RefreshValues,
-                InventoryRefresh = false, -- Z69: refresh automatically on each open
+                InventoryRefresh = Info.InventoryRefresh == true, -- exact inventory lists refresh on demand
 
                 Disabled = Info.Disabled,
                 Visible = Info.Visible,
@@ -14815,8 +14826,10 @@
 
             function Dropdown:SetRefreshFunc(Func, ShowInventoryRefresh)
                 Dropdown.RefreshFunc = type(Func) == "function" and Func or nil
-                -- Compatibility parameter retained; the popup no longer needs a Refresh button.
-                Dropdown.InventoryRefresh = false
+                -- Preserve constructor policy unless explicitly overridden by the caller.
+                if ShowInventoryRefresh ~= nil then
+                    Dropdown.InventoryRefresh = ShowInventoryRefresh == true
+                end
                 RefreshButton.Visible = Dropdown.InventoryRefresh
                     and type(Dropdown.RefreshFunc) == "function"
                 BulkActions.Visible = (Info.Multi == true and Info.ShowBulkActions ~= false)
@@ -14825,12 +14838,15 @@
             end
 
             function Dropdown:RefreshValues()
-                if Dropdown.Disabled or type(Dropdown.RefreshFunc) ~= "function" then
+                if Dropdown.Disabled or Dropdown.ZanjiRefreshBusy or type(Dropdown.RefreshFunc) ~= "function" then
                     return false
                 end
 
+                Dropdown.ZanjiRefreshBusy = true
+                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
                 local revision = Dropdown.ZanjiValuesRevision or 0
                 local ok, result = pcall(Dropdown.RefreshFunc, Dropdown)
+                Dropdown.ZanjiRefreshBusy = false
                 if not ok then
                     warn("[Dropdown Refresh] " .. tostring(result))
                     return false
@@ -14994,13 +15010,13 @@
             -- end
 
             function MenuState:Open()
-                -- Z69: one fresh snapshot per open; search, scrolling and selection reuse it.
+                -- Z69: type lists refresh on open; inventory lists reuse the last manual snapshot.
                 if MenuState.Active or MenuState.Opening or Dropdown.Disabled then
                     return
                 end
                 MenuState.Opening = true
-                if Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
-                if type(Dropdown.RefreshFunc) == "function" then
+                if not Dropdown.InventoryRefresh and Dropdown.ZanjiFormatterCache then table.clear(Dropdown.ZanjiFormatterCache) end
+                if not Dropdown.InventoryRefresh and type(Dropdown.RefreshFunc) == "function" then
                     local ok, err = pcall(Dropdown.RefreshValues, Dropdown)
                     if not ok then warn("[Dropdown Open Refresh] " .. tostring(err)) end
                 end
